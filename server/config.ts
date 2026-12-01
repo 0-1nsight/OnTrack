@@ -90,15 +90,19 @@ function resolveProjectRoot(): string {
 }
 
 function loadOrCreateLocalSecret(dataDir: string, fileName: string): string {
-  fs.mkdirSync(dataDir, { recursive: true });
-  const secretPath = path.join(dataDir, fileName);
-  if (fs.existsSync(secretPath)) {
-    const existing = fs.readFileSync(secretPath, 'utf8').trim();
-    if (existing.length >= 32) return existing;
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const secretPath = path.join(dataDir, fileName);
+    if (fs.existsSync(secretPath)) {
+      const existing = fs.readFileSync(secretPath, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(48).toString('hex');
+    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(48).toString('hex');
   }
-  const generated = crypto.randomBytes(48).toString('hex');
-  fs.writeFileSync(secretPath, generated, { mode: 0o600 });
-  return generated;
 }
 
 export function loadAppConfig(overrides?: Partial<Record<string, string>>): AppConfig {
@@ -120,15 +124,22 @@ export function loadAppConfig(overrides?: Partial<Record<string, string>>): AppC
     : path.resolve(projectRoot, 'data');
 
   let sessionSecret = (env.SESSION_SECRET || '').trim();
-  if (isProduction && sessionSecret.length < 32) {
+  if (isProduction && sessionSecret.length > 0 && sessionSecret.length < 32) {
     throw new Error(
-      'SESSION_SECRET must be at least 32 characters when NODE_ENV=production.'
+      'SESSION_SECRET must be at least 32 characters when explicitly set in NODE_ENV=production.'
     );
   }
   if (!sessionSecret) {
-    sessionSecret = isTest
-      ? crypto.randomBytes(32).toString('hex')
-      : loadOrCreateLocalSecret(dataDir, '.ontrack-session-secret');
+    if (isTest) {
+      sessionSecret = crypto.randomBytes(32).toString('hex');
+    } else {
+      sessionSecret = loadOrCreateLocalSecret(dataDir, '.ontrack-session-secret');
+      if (isProduction) {
+        console.warn(
+          '[OnTrack] SESSION_SECRET was not set; using persisted local secret in dataDir. Set SESSION_SECRET (>=32 chars) in production deployments.'
+        );
+      }
+    }
   }
 
   const rawEncKey = (env.ENCRYPTION_KEY || '').trim() || sessionSecret;

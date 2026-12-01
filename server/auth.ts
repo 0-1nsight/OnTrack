@@ -116,8 +116,14 @@ export function decryptSecret(ciphertext: string): string {
   return dec.toString('utf8');
 }
 
-export async function generateTotpEnrollment(email: string, firmName = 'OnTrack') {
-  const secret = new OTPAuth.Secret({ size: 20 });
+export async function generateTotpEnrollment(
+  email: string,
+  firmName = 'OnTrack',
+  existingSecretBase32?: string
+) {
+  const secret = existingSecretBase32
+    ? OTPAuth.Secret.fromBase32(existingSecretBase32)
+    : new OTPAuth.Secret({ size: 20 });
   const totp = new OTPAuth.TOTP({
     issuer: firmName || 'OnTrack',
     label: email,
@@ -152,7 +158,7 @@ export function verifyTotpCode(secretBase32: string, code: string): boolean {
     period: 30,
     secret: OTPAuth.Secret.fromBase32(secretBase32),
   });
-  const delta = totp.validate({ token: clean, window: 2 });
+  const delta = totp.validate({ token: clean, window: 4 });
   return delta !== null;
 }
 

@@ -12,6 +12,7 @@ const tempDataDir = vi.hoisted(() => {
 });
 
 import { createOnTrackServer } from '../server.ts';
+import { loadAppConfig } from '../server/config.ts';
 import { buildWindowsInstallerArtifact } from '../server/installerBuilder.ts';
 import { WorkspaceBoard } from '../src/types.ts';
 import { mapEngineTaskToWorkspaceTask } from '../src/utils/engineWorkspaceAdapter.ts';
@@ -190,12 +191,71 @@ describe('Stabilization Fixes: Validation Gates, Onboarding Audit Role, Tasks Do
       .set('Cookie', leadCookie);
     expect(leadEnroll.status).toBe(200);
 
+    // Calling /mfa/enroll again before confirming must preserve the same pending TOTP secret
+    const leadEnrollRepeat = await request(ctx.app)
+      .post('/api/auth/mfa/enroll')
+      .set('Cookie', leadCookie);
+    expect(leadEnrollRepeat.status).toBe(200);
+    expect(leadEnrollRepeat.body.secretBase32).toBe(leadEnroll.body.secretBase32);
+
+    // Explicit regenerate: true rotates to a fresh pending secret
+    const leadEnrollRegen = await request(ctx.app)
+      .post('/api/auth/mfa/enroll')
+      .set('Cookie', leadCookie)
+      .send({ regenerate: true });
+    expect(leadEnrollRegen.status).toBe(200);
+    expect(leadEnrollRegen.body.secretBase32).not.toBe(leadEnroll.body.secretBase32);
+
     const leadConfirm = await request(ctx.app)
       .post('/api/auth/mfa/confirm')
       .set('Cookie', leadCookie)
-      .send({ code: generateTotpToken(leadEnroll.body.secretBase32) });
+      .send({ code: generateTotpToken(leadEnrollRegen.body.secretBase32) });
     expect(leadConfirm.status).toBe(200);
     expect(leadConfirm.body.user.mfaVerified).toBe(true);
+
+    // Sign out lead and verify login with unhyphenated lowercase backup code works
+    await request(ctx.app).post('/api/auth/logout').set('Cookie', leadCookie);
+    const rawUnhyphenatedBackup = String(leadEnrollRegen.body.backupCodes[0])
+      .replace('-', '')
+      .toLowerCase();
+    const leadBackupLogin = await request(ctx.app)
+      .post('/api/auth/login')
+      .send({
+        email: 'jordan.patel@cedarbrook.example',
+        password: 'JordanLeadPass!2026',
+        backupCode: rawUnhyphenatedBackup,
+      });
+    expect(leadBackupLogin.status).toBe(200);
+    expect(leadBackupLogin.body.user.mfaVerified).toBe(true);
+
+    // Admin resets lead's 2FA -> lead must re-enroll TOTP on next login
+    const resetMfaRes = await request(ctx.app)
+      .post(`/api/auth/users/${leadUserId}/reset-mfa`)
+      .set('Cookie', activeAdminCookie);
+    expect(resetMfaRes.status).toBe(200);
+    expect(resetMfaRes.body.ok).toBe(true);
+
+    const leadPostResetLogin = await request(ctx.app)
+      .post('/api/auth/login')
+      .send({
+        email: 'jordan.patel@cedarbrook.example',
+        password: 'JordanLeadPass!2026',
+      });
+    expect(leadPostResetLogin.status).toBe(200);
+    expect(leadPostResetLogin.body.user.mustEnrollMfa).toBe(true);
+    expect(leadPostResetLogin.body.user.mfaVerified).toBe(false);
+
+    // Re-enroll & confirm after reset so subsequent leadCookie calls succeed
+    const leadReEnroll = await request(ctx.app)
+      .post('/api/auth/mfa/enroll')
+      .set('Cookie', leadPostResetLogin.headers['set-cookie']);
+    expect(leadReEnroll.status).toBe(200);
+    const leadReConfirm = await request(ctx.app)
+      .post('/api/auth/mfa/confirm')
+      .set('Cookie', leadPostResetLogin.headers['set-cookie'])
+      .send({ code: generateTotpToken(leadReEnroll.body.secretBase32) });
+    expect(leadReConfirm.status).toBe(200);
+    const activeLeadCookie = leadPostResetLogin.headers['set-cookie'];
 
     const snap = await request(ctx.app)
       .get('/api/engine/snapshot')
@@ -211,7 +271,7 @@ describe('Stabilization Fixes: Validation Gates, Onboarding Audit Role, Tasks Do
     // 5. Creating a completed task ("Tasks Done" section) preserves completed status, completedAt, and exact section placement
     const customCompletedTaskRes = await request(ctx.app)
       .post('/api/engine/tasks')
-      .set('Cookie', leadCookie)
+      .set('Cookie', activeLeadCookie)
       .send({
         project: 'Tax & Close',
         clientName: 'Tax & Close',
@@ -297,5 +357,34 @@ describe('Stabilization Fixes: Validation Gates, Onboarding Audit Role, Tasks Do
     });
     expect(artifact.buffer.byteLength).toBeGreaterThan(1000);
     expect(artifact.filename).toBe('OnTrack-Onboarding-Kit-Windows.zip');
+  });
+
+  it('auto-persists SESSION_SECRET when unset in production while still rejecting short explicit secrets', () => {
+    const prodDataDir = path.join(tempDataDir, 'prod-secret-check');
+    const prodCfg1 = loadAppConfig({
+      NODE_ENV: 'production',
+      VITEST: 'false',
+      SESSION_SECRET: '',
+      DATA_DIR: prodDataDir,
+    });
+    expect(prodCfg1.sessionSecret.length).toBeGreaterThanOrEqual(64);
+    expect(fs.existsSync(path.join(prodDataDir, '.ontrack-session-secret'))).toBe(true);
+
+    const prodCfg2 = loadAppConfig({
+      NODE_ENV: 'production',
+      VITEST: 'false',
+      SESSION_SECRET: '',
+      DATA_DIR: prodDataDir,
+    });
+    expect(prodCfg2.sessionSecret).toBe(prodCfg1.sessionSecret);
+
+    expect(() =>
+      loadAppConfig({
+        NODE_ENV: 'production',
+        VITEST: 'false',
+        SESSION_SECRET: 'too-short-secret',
+        DATA_DIR: prodDataDir,
+      })
+    ).toThrow(/SESSION_SECRET must be at least 32 characters/);
   });
 });

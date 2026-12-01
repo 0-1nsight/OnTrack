@@ -15,6 +15,7 @@ import {
 } from './auth.ts';
 import { appConfig } from './config.ts';
 import { HttpError } from './errors.ts';
+import { logger } from './logger.ts';
 import { sendMail } from './mailer.ts';
 import { serializeOidcConfig, TenantOidcConfig } from './oidc.ts';
 import { PortableSqlAdapter } from './sqlAdapter.ts';
@@ -110,6 +111,16 @@ export function buildOnboardingCredentialsText(params: {
 }
 
 export class AuthStore {
+  private readonly pendingMfaCache = new Map<
+    string,
+    {
+      otpauthUri: string;
+      qrDataUrl: string;
+      secretBase32: string;
+      backupCodes: string[];
+    }
+  >();
+
   constructor(private readonly db: PortableSqlAdapter) {}
 
   public async getBootstrapStatus(): Promise<{
@@ -407,11 +418,24 @@ export class AuthStore {
         let secretBase32: string;
         try {
           secretBase32 = decryptSecret(userRow.totp_secret_enc);
-        } catch {
-          throw new HttpError(401, 'INVALID_MFA_CODE', 'Invalid verification code.');
+        } catch (err: any) {
+          logger.warn('auth.totp_decrypt_failed', {
+            tenantId: userRow.tenant_id,
+            userId: userRow.user_id,
+            message: err?.message || 'Decryption error',
+          });
+          throw new HttpError(
+            401,
+            'INVALID_MFA_CODE',
+            'Invalid verification code. Enter your current 6-digit authenticator code or an XXXX-XXXX backup code.'
+          );
         }
         if (!verifyTotpCode(secretBase32, params.totpCode)) {
-          throw new HttpError(401, 'INVALID_MFA_CODE', 'Invalid verification code.');
+          throw new HttpError(
+            401,
+            'INVALID_MFA_CODE',
+            'Invalid verification code. Check device clock sync or enter an XXXX-XXXX backup code.'
+          );
         }
         mfaVerified = true;
       } else if (params.backupCode) {
@@ -468,8 +492,14 @@ export class AuthStore {
     userId: string,
     rawCode: string
   ): Promise<boolean> {
-    const normalized = rawCode.trim().toUpperCase();
-    const targetHash = hashOpaqueToken(normalized);
+    const rawTrimmed = rawCode.trim().toUpperCase().replace(/\s+/g, '');
+    if (!rawTrimmed) return false;
+    const candidateFormats = new Set<string>([rawTrimmed]);
+    if (/^[0-9A-F]{8}$/.test(rawTrimmed)) {
+      candidateFormats.add(`${rawTrimmed.slice(0, 4)}-${rawTrimmed.slice(4)}`);
+    }
+    const candidateHashes = Array.from(candidateFormats).map((c) => hashOpaqueToken(c));
+
     return this.db.withTenantTransaction({ tenantId, userId }, async (tx) => {
       const row = await tx.get<{ backup_codes_json: string | null }>(
         'SELECT backup_codes_json FROM shift_users WHERE tenant_id = ? AND user_id = ?',
@@ -479,7 +509,7 @@ export class AuthStore {
       const list: string[] = row?.backup_codes_json
         ? JSON.parse(row.backup_codes_json)
         : [];
-      const idx = list.indexOf(targetHash);
+      const idx = list.findIndex((h) => candidateHashes.includes(h));
       if (idx === -1) return false;
       list.splice(idx, 1);
       await tx.run(
@@ -638,10 +668,15 @@ export class AuthStore {
     });
   }
 
-  public async beginMfaEnrollment(tenantId: string, userId: string) {
+  public async beginMfaEnrollment(
+    tenantId: string,
+    userId: string,
+    options?: { regenerate?: boolean }
+  ) {
+    const cacheKey = `${tenantId}:${userId}`;
     return this.db.withTenantTransaction({ tenantId, userId }, async (tx) => {
       const u = await tx.get<any>(
-        `SELECT u.email, u.totp_enabled, t.name as tenant_name
+        `SELECT u.email, u.totp_enabled, u.totp_secret_enc, u.backup_codes_json, t.name as tenant_name
          FROM shift_users u
          JOIN tenants t ON t.id = u.tenant_id
          WHERE u.tenant_id = ? AND u.user_id = ?`,
@@ -650,11 +685,47 @@ export class AuthStore {
       );
       if (!u) throw new HttpError(404, 'USER_NOT_FOUND', 'User not found');
       if (u.totp_enabled) {
+        this.pendingMfaCache.delete(cacheKey);
         throw new HttpError(
           409,
           'MFA_ALREADY_ENABLED',
           'Two-factor authentication is already enabled for this account.'
         );
+      }
+
+      if (!options?.regenerate && u.totp_secret_enc) {
+        let existingSecret: string | null;
+        try {
+          existingSecret = decryptSecret(u.totp_secret_enc);
+        } catch {
+          existingSecret = null;
+        }
+        if (existingSecret) {
+          const cached = this.pendingMfaCache.get(cacheKey);
+          if (cached && cached.secretBase32 === existingSecret) {
+            return cached;
+          }
+          const rebuilt = await generateTotpEnrollment(
+            u.email,
+            u.tenant_name || 'OnTrack',
+            existingSecret
+          );
+          await tx.run(
+            `UPDATE shift_users SET backup_codes_json = ?
+             WHERE tenant_id = ? AND user_id = ?`,
+            JSON.stringify(rebuilt.backupCodeHashes),
+            tenantId,
+            userId
+          );
+          const payload = {
+            otpauthUri: rebuilt.otpauthUri,
+            qrDataUrl: rebuilt.qrDataUrl,
+            secretBase32: rebuilt.secretBase32,
+            backupCodes: rebuilt.backupCodes,
+          };
+          this.pendingMfaCache.set(cacheKey, payload);
+          return payload;
+        }
       }
 
       const enrollment = await generateTotpEnrollment(u.email, u.tenant_name || 'OnTrack');
@@ -670,12 +741,14 @@ export class AuthStore {
         userId
       );
 
-      return {
+      const payload = {
         otpauthUri: enrollment.otpauthUri,
         qrDataUrl: enrollment.qrDataUrl,
         secretBase32: enrollment.secretBase32,
         backupCodes: enrollment.backupCodes,
       };
+      this.pendingMfaCache.set(cacheKey, payload);
+      return payload;
     });
   }
 
@@ -685,6 +758,7 @@ export class AuthStore {
     code: string,
     sessionId?: string
   ): Promise<boolean> {
+    const cacheKey = `${tenantId}:${userId}`;
     return this.db.withTenantTransaction({ tenantId, userId }, async (tx) => {
       const u = await tx.get<{ totp_secret_enc: string | null }>(
         'SELECT totp_secret_enc FROM shift_users WHERE tenant_id = ? AND user_id = ?',
@@ -712,6 +786,7 @@ export class AuthStore {
           sessionId
         );
       }
+      this.pendingMfaCache.delete(cacheKey);
       return true;
     });
   }
@@ -1086,6 +1161,7 @@ export class AuthStore {
     tenantId: string;
     actorUserId: string;
     targetUserId: string;
+    resetMfa?: boolean;
   }): Promise<{
     userId: string;
     tenantId: string;
@@ -1119,15 +1195,30 @@ export class AuthStore {
           throw new HttpError(400, 'ACCOUNT_DISABLED', 'Cannot rotate onboarding key for a disabled user.');
         }
 
-        await tx.run(
-          `UPDATE shift_users
-           SET onboarding_key_hash = ?, onboarding_key_expires_utc = ?, must_set_password = 1
-           WHERE tenant_id = ? AND user_id = ?`,
-          onboardingKeyHash,
-          expiresAtUtc,
-          params.tenantId,
-          params.targetUserId
-        );
+        if (params.resetMfa) {
+          this.pendingMfaCache.delete(`${params.tenantId}:${params.targetUserId}`);
+          await tx.run(
+            `UPDATE shift_users
+             SET onboarding_key_hash = ?, onboarding_key_expires_utc = ?, must_set_password = 1,
+                 totp_enabled = 0, totp_secret_enc = NULL, backup_codes_json = NULL,
+                 must_enroll_mfa = CASE WHEN role = 'client' THEN 0 ELSE 1 END
+             WHERE tenant_id = ? AND user_id = ?`,
+            onboardingKeyHash,
+            expiresAtUtc,
+            params.tenantId,
+            params.targetUserId
+          );
+        } else {
+          await tx.run(
+            `UPDATE shift_users
+             SET onboarding_key_hash = ?, onboarding_key_expires_utc = ?, must_set_password = 1
+             WHERE tenant_id = ? AND user_id = ?`,
+            onboardingKeyHash,
+            expiresAtUtc,
+            params.tenantId,
+            params.targetUserId
+          );
+        }
 
         await tx.run(
           `INSERT INTO audit_logs (id, tenant_id, actor_user_id, actor_role, target_user_id, action, details, created_at_utc)
@@ -1136,7 +1227,7 @@ export class AuthStore {
           params.tenantId,
           params.actorUserId,
           params.targetUserId,
-          `Rotated onboarding access key for ${userRow.email}`,
+          `Rotated onboarding access key for ${userRow.email}${params.resetMfa ? ' (with 2FA reset)' : ''}`,
           nowIso
         );
 
@@ -1150,6 +1241,65 @@ export class AuthStore {
           accountAccessKey,
           expiresAtUtc,
         };
+      }
+    );
+  }
+
+  public async resetUserMfa(params: {
+    tenantId: string;
+    actorUserId: string;
+    targetUserId: string;
+  }): Promise<{ userId: string; email: string }> {
+    if (params.actorUserId === params.targetUserId) {
+      throw new HttpError(
+        400,
+        'CANNOT_RESET_OWN_MFA',
+        'Cannot reset your own 2FA directly. Use a backup code or another Admin/IT account.'
+      );
+    }
+    const nowIso = new Date().toISOString();
+    this.pendingMfaCache.delete(`${params.tenantId}:${params.targetUserId}`);
+
+    return this.db.withTenantTransaction(
+      { tenantId: params.tenantId, userId: params.actorUserId },
+      async (tx) => {
+        const userRow = await tx.get<any>(
+          `SELECT user_id, email, role FROM shift_users WHERE tenant_id = ? AND user_id = ?`,
+          params.tenantId,
+          params.targetUserId
+        );
+        if (!userRow) {
+          throw new HttpError(404, 'USER_NOT_FOUND', 'User not found in this firm.');
+        }
+
+        const mustEnroll = userRow.role === 'client' ? 0 : 1;
+        await tx.run(
+          `UPDATE shift_users
+           SET totp_enabled = 0, totp_secret_enc = NULL, backup_codes_json = NULL, must_enroll_mfa = ?
+           WHERE tenant_id = ? AND user_id = ?`,
+          mustEnroll,
+          params.tenantId,
+          params.targetUserId
+        );
+        await tx.run(
+          `UPDATE sessions SET revoked_at_utc = ?
+           WHERE tenant_id = ? AND user_id = ? AND revoked_at_utc IS NULL`,
+          nowIso,
+          params.tenantId,
+          params.targetUserId
+        );
+        await tx.run(
+          `INSERT INTO audit_logs (id, tenant_id, actor_user_id, actor_role, target_user_id, action, details, created_at_utc)
+           VALUES (?, ?, ?, 'admin_it', ?, 'user.mfa_reset', ?, ?)`,
+          `aud-${crypto.randomBytes(6).toString('hex')}`,
+          params.tenantId,
+          params.actorUserId,
+          params.targetUserId,
+          `Admin reset 2FA TOTP enrollment for ${userRow.email}`,
+          nowIso
+        );
+
+        return { userId: userRow.user_id, email: userRow.email };
       }
     );
   }

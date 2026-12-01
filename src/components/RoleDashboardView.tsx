@@ -38,6 +38,7 @@ import {
   AuthUser,
   StaffProvisionBundle,
   provisionStaffUserWithKeysApi,
+  resetStaffUserMfaApi,
   rotateStaffUserKeysApi,
 } from '../services/authClient';
 import {
@@ -409,6 +410,19 @@ export const RoleDashboardView: React.FC<RoleDashboardViewProps> = ({
       await loadData();
     } catch (err: any) {
       onNotify(err?.message || 'Unable to re-generate onboarding keys.');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleResetStaffMfa = async (userId: string, userEmail: string) => {
+    setBusyAction(true);
+    try {
+      await resetStaffUserMfaApi(userId);
+      onNotify(`Reset 2FA for ${userEmail}. They will enroll a fresh authenticator QR on next sign-in.`);
+      await loadData();
+    } catch (err: any) {
+      onNotify(err?.message || 'Unable to reset 2FA.');
     } finally {
       setBusyAction(false);
     }
@@ -1126,15 +1140,32 @@ export const RoleDashboardView: React.FC<RoleDashboardViewProps> = ({
                         </button>
                       </td>
                       <td className="py-2.5 pr-3 text-right">
-                        <button
-                          type="button"
-                          disabled={busyAction || !currentUser || currentUser.isDemoSandbox}
-                          onClick={() => void handleRotateStaffKeys(u.userId)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
-                        >
-                          <KeyRound className="w-3 h-3" />
-                          <span>Re-generate Keys</span>
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyAction || !currentUser || currentUser.isDemoSandbox}
+                            onClick={() => void handleRotateStaffKeys(u.userId)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            <KeyRound className="w-3 h-3" />
+                            <span>Re-generate Keys</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={
+                              busyAction ||
+                              !currentUser ||
+                              currentUser.isDemoSandbox ||
+                              u.userId === currentUser.userId
+                            }
+                            onClick={() => void handleResetStaffMfa(u.userId, u.email)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-200 dark:border-amber-800 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-40 cursor-pointer"
+                            title="Reset user's TOTP authenticator enrollment"
+                          >
+                            <ShieldAlert className="w-3 h-3" />
+                            <span>Reset 2FA</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                       );

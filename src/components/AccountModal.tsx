@@ -12,6 +12,8 @@ import {
   UserCircle2,
   KeyRound,
   Trash2,
+  Copy,
+  RefreshCw,
 } from 'lucide-react';
 import {
   AuthUser,
@@ -68,7 +70,12 @@ interface AccountModalProps {
   onClose: () => void;
 }
 
-export const AccountModal: React.FC<AccountModalProps> = ({
+export const AccountModal: React.FC<AccountModalProps> = (props) => {
+  if (!props.isOpen) return null;
+  return <AccountModalBody key={props.user?.userId || 'anon'} {...props} />;
+};
+
+const AccountModalBody: React.FC<AccountModalProps> = ({
   isOpen,
   user,
   userProfile,
@@ -144,6 +151,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [mfaConfirmCode, setMfaConfirmCode] = useState('');
   const [mfaVerifyCode, setMfaVerifyCode] = useState('');
   const [isVerifyingMfa, setIsVerifyingMfa] = useState(false);
+  const [isRegeneratingMfa, setIsRegeneratingMfa] = useState(false);
+  const [copiedBackupCodes, setCopiedBackupCodes] = useState(false);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const mfaConfirmedRef = useRef(false);
 
@@ -274,13 +283,29 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     }
   };
 
-  const handleStartMfa = async () => {
+  const handleStartMfa = async (regenerate = false) => {
     setLocalError(null);
+    if (regenerate) {
+      setIsRegeneratingMfa(true);
+    }
     try {
-      const data = await beginMfaEnrollment();
+      const data = await beginMfaEnrollment({ regenerate });
       setMfaEnrollment(data);
+      setCopiedBackupCodes(false);
     } catch (err: any) {
       setLocalError(err?.message || 'Failed to begin TOTP setup.');
+    } finally {
+      setIsRegeneratingMfa(false);
+    }
+  };
+
+  const handleCopyBackupCodes = async (codes: string[]) => {
+    try {
+      await navigator.clipboard.writeText(codes.join('\n'));
+      setCopiedBackupCodes(true);
+      setFeedback('Copied all 8 recovery backup codes.');
+    } catch {
+      setLocalError('Copy blocked by browser permissions. Save the 8 codes manually.');
     }
   };
 
@@ -810,7 +835,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                   {!mfaEnrollment && (
                     <button
                       type="button"
-                      onClick={handleStartMfa}
+                      onClick={() => void handleStartMfa(false)}
                       className="px-2.5 py-1 font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded cursor-pointer"
                     >
                       Setup TOTP
@@ -820,19 +845,49 @@ export const AccountModal: React.FC<AccountModalProps> = ({
 
                 {mfaEnrollment && (
                   <form onSubmit={handleConfirmMfa} className="space-y-3 pt-1">
-                    <div className="flex flex-col sm:flex-row gap-3 items-center">
+                    <div className="flex flex-col sm:flex-row gap-3 items-start">
                       <img
                         src={mfaEnrollment.qrDataUrl}
                         alt="TOTP QR Code"
-                        className="w-28 h-28 rounded border border-slate-200 bg-white p-1"
+                        className="w-28 h-28 rounded border border-slate-200 bg-white p-1 shrink-0"
                       />
-                      <div className="space-y-1.5 text-[11px] text-slate-700 dark:text-slate-300">
-                        <div>Scan with your authenticator app or enter secret:</div>
+                      <div className="space-y-2 text-[11px] text-slate-700 dark:text-slate-300 flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>Scan with your authenticator app or enter secret:</span>
+                          <button
+                            type="button"
+                            disabled={isRegeneratingMfa}
+                            onClick={() => void handleStartMfa(true)}
+                            className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50 cursor-pointer shrink-0"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>{isRegeneratingMfa ? 'Rotating...' : 'New Secret'}</span>
+                          </button>
+                        </div>
                         <div className="font-mono bg-white dark:bg-slate-900 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 break-all">
                           {mfaEnrollment.secretBase32}
                         </div>
-                        <div className="text-slate-500">
-                          Backup codes: {mfaEnrollment.backupCodes.slice(0, 4).join(', ')}
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                              Save all 8 one-time recovery backup codes:
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyBackupCodes(mfaEnrollment.backupCodes)}
+                              className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                              <span>{copiedBackupCodes ? 'Copied' : 'Copy All'}</span>
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 font-mono text-[10px] bg-white dark:bg-slate-900 p-1.5 rounded border border-slate-200 dark:border-slate-700">
+                            {mfaEnrollment.backupCodes.map((code) => (
+                              <span key={code} className="px-1 py-0.5 text-center select-all">
+                                {code}
+                              </span>
+                            ))}
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -842,7 +897,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                         required
                         value={mfaConfirmCode}
                         onChange={(e) => setMfaConfirmCode(e.target.value)}
-                        placeholder="Enter 6-digit code"
+                        placeholder="Enter 6-digit code from app"
                         className="flex-1 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded font-mono"
                       />
                       <button

@@ -113,6 +113,7 @@ export class PortableSqlAdapter implements SqlExecutor {
         fs.mkdirSync(path.dirname(resolved), { recursive: true });
       }
       this.sqliteDb = new DatabaseSync(resolved);
+      this.sqliteDb.exec('PRAGMA busy_timeout = 5000;');
       if (resolved !== ':memory:') {
         this.sqliteDb.exec('PRAGMA journal_mode = WAL;');
       }

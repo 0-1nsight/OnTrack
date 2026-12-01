@@ -111,7 +111,14 @@ const ProvisionUserSchema = z.object({
 const RotateKeyBodySchema = z.object({
   workstationLabel: z.string().trim().max(120).optional(),
   appUrl: z.string().trim().url().optional(),
+  resetMfa: z.boolean().optional(),
 });
+
+const MfaEnrollBodySchema = z
+  .object({
+    regenerate: z.boolean().optional(),
+  })
+  .optional();
 
 const KeyLoginSchema = z.object({
   email: z.string().trim().email(),
@@ -354,9 +361,11 @@ export function createAuthRouter(deps: {
           'Create your account password first before setting up Two-Factor Authentication.'
         );
       }
+      const parsedBody = MfaEnrollBodySchema.parse(req.body || {});
       const enrollment = await deps.authStore.beginMfaEnrollment(
         authCtx.tenantId,
-        authCtx.userId
+        authCtx.userId,
+        { regenerate: Boolean(parsedBody?.regenerate) }
       );
       res.json(enrollment);
     })
@@ -589,6 +598,7 @@ export function createAuthRouter(deps: {
         tenantId: authCtx.tenantId,
         actorUserId: authCtx.userId,
         targetUserId: req.params.userId,
+        resetMfa: Boolean(input.resetMfa),
       });
 
       const deviceId = `dev-${rotated.userId}-ws`;
@@ -637,6 +647,31 @@ export function createAuthRouter(deps: {
         credentialsText,
         credentialsFilename: makeCredentialsFilename(rotated.email),
       });
+    })
+  );
+
+  router.post(
+    '/users/:userId/reset-mfa',
+    asyncHandler(async (req, res) => {
+      const authCtx = await resolveHttpAuthContext(req, deps);
+      if (authCtx.role !== 'admin_it') {
+        throw new HttpError(
+          403,
+          'FORBIDDEN',
+          'Only Firm Admin/IT can reset 2FA enrollment for staff accounts.'
+        );
+      }
+      const out = await deps.authStore.resetUserMfa({
+        tenantId: authCtx.tenantId,
+        actorUserId: authCtx.userId,
+        targetUserId: req.params.userId,
+      });
+      await deps.wsGateway.publish({
+        tenantId: authCtx.tenantId,
+        affectedUserId: req.params.userId,
+        eventType: 'state:updated',
+      });
+      res.json({ ok: true, ...out });
     })
   );
 

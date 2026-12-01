@@ -327,6 +327,7 @@ export default function App() {
   const pendingTaskTempBySigRef = useRef<Map<string, string>>(new Map());
   const wsRef = useRef<WebSocket | null>(null);
   const lastHydrateTriggerMsRef = useRef<number>(0);
+  const authEpochRef = useRef(0);
   useEffect(() => {
     liveActivityRef.current = liveActivity;
   }, [liveActivity]);
@@ -530,7 +531,9 @@ export default function App() {
         return;
       }
 
+      const epoch = authEpochRef.current;
       await Promise.resolve();
+      if (authEpochRef.current !== epoch) return;
       setEngineSyncStatus('syncing');
       try {
         const snapshot = await fetchEngineSnapshot({
@@ -540,6 +543,7 @@ export default function App() {
           targetUserId: currentUser.userId,
           drilldownGranted: false,
         });
+        if (authEpochRef.current !== epoch) return;
 
         setEnginePrivacyRules(snapshot.privacyRules || []);
         setSyncConflicts(snapshot.conflicts || []);
@@ -669,6 +673,7 @@ export default function App() {
   );
 
   const refreshAuthSession = useCallback(async (): Promise<AuthUser | null> => {
+    const epoch = authEpochRef.current;
     let refreshedUser: AuthUser | null = null;
     try {
       const [status, session] = await Promise.all([
@@ -679,6 +684,7 @@ export default function App() {
         })),
         fetchAuthSession().catch(() => ({ authenticated: false, user: null })),
       ]);
+      if (authEpochRef.current !== epoch) return null;
       setNeedsInitialSetup(Boolean(status.needsInitialSetup));
       setDemoModeEnabled(Boolean(status.demoModeEnabled));
       if (status.demoModeEnabled) {
@@ -686,6 +692,7 @@ export default function App() {
           demoModeEnabled: false,
           accounts: [],
         }));
+        if (authEpochRef.current !== epoch) return null;
         setDemoAccounts(demoList.accounts || []);
       } else {
         setDemoAccounts([]);
@@ -711,7 +718,9 @@ export default function App() {
         setUserProfile(null);
       }
     } finally {
-      setAuthReady(true);
+      if (authEpochRef.current === epoch) {
+        setAuthReady(true);
+      }
     }
     return refreshedUser;
   }, []);
@@ -958,6 +967,7 @@ export default function App() {
     backupCode?: string;
     isClientPortal?: boolean;
   }) => {
+    authEpochRef.current += 1;
     setAuthError(null);
     try {
       const trimmedTotp = payload.totpCode?.trim() || '';
@@ -1003,6 +1013,7 @@ export default function App() {
     email: string;
     accessKey: string;
   }) => {
+    authEpochRef.current += 1;
     setAuthError(null);
     try {
       const res = await loginWithAccessKeyApi(payload);
@@ -1036,6 +1047,7 @@ export default function App() {
   };
 
   const handleDemoLogin = async (userId: string) => {
+    authEpochRef.current += 1;
     setAuthError(null);
     try {
       const res = await loginWithDemoAccount(userId);
@@ -1069,6 +1081,7 @@ export default function App() {
     email: string;
     password: string;
   }) => {
+    authEpochRef.current += 1;
     setAuthError(null);
     try {
       const res = await bootstrapFirmAdmin(payload);
@@ -1101,7 +1114,8 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    await logoutSession();
+    authEpochRef.current += 1;
+    await logoutSession().catch(() => undefined);
     resetWorkspaceState();
     setAuthError(null);
     setUser(null);
@@ -1112,6 +1126,7 @@ export default function App() {
     setPrefsModalOpen(false);
     setQuickLogOpen(false);
     setShowLanding(true);
+    setAuthReady(true);
     showToast('Signed out.');
   };
 

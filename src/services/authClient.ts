@@ -186,7 +186,7 @@ export async function provisionStaffUserWithKeysApi(payload: {
 
 export async function rotateStaffUserKeysApi(
   userId: string,
-  payload?: { workstationLabel?: string; appUrl?: string }
+  payload?: { workstationLabel?: string; appUrl?: string; resetMfa?: boolean }
 ): Promise<StaffProvisionBundle> {
   const res = await fetch(
     `/api/auth/provision-user/${encodeURIComponent(userId)}/rotate-key`,
@@ -195,6 +195,23 @@ export async function rotateStaffUserKeysApi(
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
+    }
+  );
+  return parseJsonOrThrow(res);
+}
+
+export async function resetStaffUserMfaApi(userId: string): Promise<{
+  ok: boolean;
+  userId: string;
+  email: string;
+}> {
+  const res = await fetch(
+    `/api/auth/users/${encodeURIComponent(userId)}/reset-mfa`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
     }
   );
   return parseJsonOrThrow(res);
@@ -229,7 +246,9 @@ export async function logoutSession(): Promise<void> {
   });
 }
 
-export async function beginMfaEnrollment(): Promise<{
+export async function beginMfaEnrollment(options?: {
+  regenerate?: boolean;
+}): Promise<{
   qrDataUrl: string;
   secretBase32: string;
   backupCodes: string[];
@@ -237,6 +256,8 @@ export async function beginMfaEnrollment(): Promise<{
   const res = await fetch('/api/auth/mfa/enroll', {
     method: 'POST',
     credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options?.regenerate ? { regenerate: true } : {}),
   });
   return parseJsonOrThrow(res);
 }

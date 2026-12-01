@@ -224,10 +224,15 @@ export async function createOnTrackServer(options?: CreateServerOptions) {
   }, 60 * 60 * 1000);
   retentionTimer.unref();
 
+  let vite: Awaited<ReturnType<typeof import('vite').createServer>> | null = null;
   if (!appConfig.isProduction && !appConfig.isTest && !options?.disableVite) {
     const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server },
+        ws: process.env.DISABLE_HMR === 'true' ? false : { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -250,6 +255,10 @@ export async function createOnTrackServer(options?: CreateServerOptions) {
 
   const close = async () => {
     clearInterval(retentionTimer);
+    if (vite) {
+      await vite.close().catch(() => undefined);
+      vite = null;
+    }
     await wsGateway.close();
     await new Promise<void>((resolve) => {
       if (!server.listening) return resolve();
@@ -268,9 +277,29 @@ export async function createOnTrackServer(options?: CreateServerOptions) {
   };
 }
 
+function resolveCliPort(defaultPort: number): number {
+  const idx = process.argv.indexOf('--port');
+  if (idx !== -1 && process.argv[idx + 1]) {
+    const parsed = Number(process.argv[idx + 1]);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      return parsed;
+    }
+  }
+  return defaultPort;
+}
+
 async function startCliServer() {
   const instance = await createOnTrackServer();
-  const port = appConfig.port;
+  const port = resolveCliPort(appConfig.port);
+
+  instance.server.on('error', (err: NodeJS.ErrnoException) => {
+    logger.error('server.listen_error', {
+      port,
+      code: err.code || 'LISTEN_ERROR',
+      message: err.message,
+    });
+    void instance.close().finally(() => process.exit(1));
+  });
 
   instance.server.listen(port, '0.0.0.0', () => {
     logger.info('server.listening', {

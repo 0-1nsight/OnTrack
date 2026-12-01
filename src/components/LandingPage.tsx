@@ -465,35 +465,51 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                         </div>
                       )}
 
-                      {mode === 'login' && loginMethod === 'password' && (
-                        <div className="grid grid-cols-2 gap-2 items-end">
-                          <div>
-                            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                              2FA / Backup Code
-                            </label>
-                            <input
-                              type="text"
-                              name="totpCode"
-                              autoComplete="one-time-code"
-                              value={totpCode}
-                              onChange={(e) => {
-                                if (authError) onClearAuthError?.();
-                                setTotpCode(e.target.value);
-                              }}
-                              placeholder="6-digit code (if enabled)"
-                              className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white font-mono"
-                            />
+                      {mode === 'login' && loginMethod === 'password' && (() => {
+                        const isMfaError = /verification code|authenticator|backup code|2fa|mfa/i.test(
+                          authError || ''
+                        );
+                        return (
+                          <div className="space-y-1.5">
+                            <div className="grid grid-cols-2 gap-2 items-end">
+                              <div>
+                                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                                  2FA / Backup Code
+                                </label>
+                                <input
+                                  type="text"
+                                  name="totpCode"
+                                  autoComplete="one-time-code"
+                                  value={totpCode}
+                                  onChange={(e) => {
+                                    if (authError) onClearAuthError?.();
+                                    setTotpCode(e.target.value);
+                                  }}
+                                  placeholder="6-digit or XXXX-XXXX"
+                                  className={`w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 rounded-lg text-slate-900 dark:text-white font-mono border ${
+                                    isMfaError
+                                      ? 'border-rose-500 ring-2 ring-rose-500/20'
+                                      : 'border-slate-200 dark:border-slate-700'
+                                  }`}
+                                />
+                              </div>
+                              <label className="flex items-center gap-1.5 pb-2 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={isClientPortal}
+                                  onChange={(e) => setIsClientPortal(e.target.checked)}
+                                />
+                                <span>Client Portal</span>
+                              </label>
+                            </div>
+                            {isMfaError && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                                Enter the latest 6-digit code from your authenticator (verify device clock sync) or an XXXX-XXXX backup code. Ask your Admin to Reset 2FA if you lost your authenticator entry.
+                              </p>
+                            )}
                           </div>
-                          <label className="flex items-center gap-1.5 pb-2 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={isClientPortal}
-                              onChange={(e) => setIsClientPortal(e.target.checked)}
-                            />
-                            <span>Client Portal</span>
-                          </label>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       <button
                         type="submit"
